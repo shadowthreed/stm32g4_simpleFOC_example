@@ -8,8 +8,6 @@ void setup() {
 void loop() {
   led_toggle(Led::Led2);
   delay(500);
-  led_toggle(Led::Led3);
-  delay(500);
 }
 
 extern "C" void SystemClock_Config(void) {
