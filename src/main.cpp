@@ -21,9 +21,11 @@ constexpr uint32_t kReportPeriodMs = 250;
 
 constexpr int kMotorPolePairs = 1;
 constexpr float kBusVoltage = 12.0f;
-constexpr float kInitialOpenLoopVoltage = 0.4f;
-constexpr float kMaximumOpenLoopVoltage = 1.2f;
-constexpr float kOpenLoopMotorVelocity = 2.0f;  // Motor shaft rad/s.
+constexpr float kDriverVoltageLimit = 1.2f;
+constexpr float kClosedLoopVoltageLimit = 0.8f;
+constexpr float kAlignmentVoltage = 0.4f;
+constexpr float kIndexSearchVelocity = 1.0f;
+constexpr float kClosedLoopMotorVelocity = 2.0f;  // Motor shaft rad/s.
 
 // Board schematic: USART2_RX = PB4 and USART2_TX = PB3. Do not use the
 // generic board's default Serial mapping (PA3/PA2), which conflicts with the
@@ -39,8 +41,8 @@ BLDCDriver6PWM driver(PA8, PB13, PA9, PA12, PA10, PB15);
 BLDCMotor motor(kMotorPolePairs);
 
 bool motor_running = false;
+bool foc_aligned = false;
 float target_motor_velocity = 0.0f;
-float test_voltage = kInitialOpenLoopVoltage;
 
 void handleEncoderA() {
   encoder.handleA();
@@ -62,6 +64,11 @@ void stopMotor() {
 }
 
 void startMotor(float velocity) {
+  if (!foc_aligned) {
+    debug_serial.println("ALIGN first: send a");
+    return;
+  }
+
   target_motor_velocity = velocity;
   motor.enable();
   motor_running = true;
@@ -70,17 +77,69 @@ void startMotor(float velocity) {
   debug_serial.println(" rad/s");
 }
 
-void setTestVoltage(float voltage) {
+bool searchEncoderIndex() {
+  if (!encoder.needsSearch()) {
+    debug_serial.println("INDEX: already found");
+    return true;
+  }
+
+  debug_serial.println("INDEX: application-level open-loop search");
+  motor.controller = MotionControlType::velocity_openloop;
+  motor.voltage_limit = kAlignmentVoltage;
+
+  const uint32_t search_start_ms = millis();
+  while (encoder.needsSearch() && millis() - search_start_ms < 10000U) {
+    motor.loopFOC();
+    motor.move(kIndexSearchVelocity);
+
+    if (debug_serial.available() > 0) {
+      const int command = debug_serial.read();
+      if (command == 's' || command == 'S') {
+        debug_serial.println("INDEX: aborted by user");
+        break;
+      }
+    }
+  }
+
+  motor.disable();
+  motor.controller = MotionControlType::velocity;
+  motor.voltage_limit = kClosedLoopVoltageLimit;
+
+  if (encoder.needsSearch()) {
+    debug_serial.println("ERROR: index not found");
+    return false;
+  }
+
+  debug_serial.println("INDEX: found");
+  return true;
+}
+
+void alignFoc() {
   if (motor_running) {
-    debug_serial.println("STOP first, then select a voltage level");
+    debug_serial.println("STOP first, then align");
     return;
   }
 
-  test_voltage = voltage;
-  motor.voltage_limit = test_voltage;
-  debug_serial.print("Test voltage = ");
-  debug_serial.print(test_voltage, 1);
-  debug_serial.println(" V");
+  debug_serial.println("ALIGN: index search and electrical zero calibration");
+  motor.enable();
+  if (!searchEncoderIndex()) {
+    motor.disable();
+    return;
+  }
+
+  motor.enable();
+  foc_aligned = motor.initFOC();
+  motor.disable();
+
+  if (!foc_aligned) {
+    debug_serial.println("ERROR: FOC alignment failed");
+    return;
+  }
+
+  debug_serial.print("ALIGN OK, zero_electric_angle=");
+  debug_serial.print(motor.zero_electric_angle, 6);
+  debug_serial.print(", sensor_direction=");
+  debug_serial.println(motor.sensor_direction == Direction::CW ? "CW" : "CCW");
 }
 
 void processCommand() {
@@ -88,31 +147,25 @@ void processCommand() {
     switch (debug_serial.read()) {
       case 'f':
       case 'F':
-        startMotor(kOpenLoopMotorVelocity);
+        startMotor(kClosedLoopMotorVelocity);
         break;
       case 'r':
       case 'R':
-        startMotor(-kOpenLoopMotorVelocity);
+        startMotor(-kClosedLoopMotorVelocity);
         break;
       case 's':
       case 'S':
         stopMotor();
         break;
-      case '1':
-        setTestVoltage(0.4f);
-        break;
-      case '2':
-        setTestVoltage(0.8f);
-        break;
-      case '3':
-        setTestVoltage(1.2f);
+      case 'a':
+      case 'A':
+        alignFoc();
         break;
       case '\r':
       case '\n':
         break;
       default:
-        debug_serial.println(
-            "Commands: f=forward, r=reverse, s=stop, 1/2/3=voltage");
+        debug_serial.println("Commands: a=align, f=forward, r=reverse, s=stop");
         break;
     }
   }
@@ -124,6 +177,7 @@ void setup() {
   led_init();
 
   debug_serial.begin(115200);
+  SimpleFOCDebug::enable(&debug_serial);
 
   encoder.quadrature = Quadrature::ON;
   encoder.pullup = Pullup::USE_EXTERN;
@@ -131,7 +185,7 @@ void setup() {
   encoder.enableInterrupts(handleEncoderA, handleEncoderB, handleEncoderZ);
 
   driver.voltage_power_supply = kBusVoltage;
-  driver.voltage_limit = kMaximumOpenLoopVoltage;
+  driver.voltage_limit = kDriverVoltageLimit;
   driver.pwm_frequency = 25000;
   driver.dead_zone = 0.02f;
   if (!driver.init()) {
@@ -143,8 +197,17 @@ void setup() {
   }
 
   motor.linkDriver(&driver);
-  motor.controller = MotionControlType::velocity_openloop;
-  motor.voltage_limit = test_voltage;
+  motor.linkSensor(&encoder);
+  motor.controller = MotionControlType::velocity;
+  motor.torque_controller = TorqueControlType::voltage;
+  motor.voltage_limit = kClosedLoopVoltageLimit;
+  motor.voltage_sensor_align = kAlignmentVoltage;
+  motor.velocity_index_search = kIndexSearchVelocity;
+  motor.PID_velocity.P = 0.2f;
+  motor.PID_velocity.I = 2.0f;
+  motor.PID_velocity.D = 0.0f;
+  motor.PID_velocity.output_ramp = 20.0f;
+  motor.LPF_velocity.Tf = 0.02f;
   if (!motor.init()) {
     debug_serial.println("ERROR: motor init failed");
     driver.disable();
@@ -158,12 +221,11 @@ void setup() {
   // state. Rotation is only permitted after a serial command.
   motor.disable();
 
-  debug_serial.println("Low-voltage open-loop phase test");
+  debug_serial.println("Encoder closed-loop velocity test");
+  debug_serial.println("Commands: a=align, f=forward, r=reverse, s=stop");
+  debug_serial.println("Power stage is disabled; send a to align first.");
   debug_serial.println(
-      "Commands: f=forward, r=reverse, s=stop, 1=0.4V, 2=0.8V, 3=1.2V");
-  debug_serial.println("Power stage is disabled; send f or r to start.");
-  debug_serial.println(
-      "run,target_rad_s,test_voltage,openloop_angle,dc_u,dc_v,dc_w,"
+      "aligned,run,target_rad_s,actual_rad_s,uq,dc_u,dc_v,dc_w,"
       "motor_count,output_deg,index_found");
 }
 
@@ -171,13 +233,11 @@ void loop() {
   processCommand();
 
   if (motor_running) {
-    // SimpleFOC 2.4 separates motion-target calculation from applying the
-    // phase voltage. Both calls are required, including in open-loop mode.
     motor.loopFOC();
     motor.move(target_motor_velocity);
+  } else {
+    encoder.update();
   }
-
-  encoder.update();
 
   static uint32_t last_report_ms = 0;
   const uint32_t now_ms = millis();
@@ -192,13 +252,15 @@ void loop() {
   const float motor_angle_deg = motor_angle_rad * kRadiansToDegrees;
   const float output_angle_deg = motor_angle_deg / kGearRatio;
 
+  debug_serial.print(foc_aligned ? 1 : 0);
+  debug_serial.print(',');
   debug_serial.print(motor_running ? 1 : 0);
   debug_serial.print(',');
   debug_serial.print(target_motor_velocity, 3);
   debug_serial.print(',');
-  debug_serial.print(test_voltage, 1);
+  debug_serial.print(motor.shaft_velocity, 3);
   debug_serial.print(',');
-  debug_serial.print(motor.shaft_angle, 3);
+  debug_serial.print(motor.voltage.q, 3);
   debug_serial.print(',');
   debug_serial.print(driver.dc_a, 4);
   debug_serial.print(',');
