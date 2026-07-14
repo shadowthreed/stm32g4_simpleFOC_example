@@ -26,10 +26,20 @@ constexpr float kDriverVoltageLimit = 1.2f;
 constexpr float kClosedLoopVoltageLimit = 0.8f;
 constexpr float kAlignmentVoltage = 0.4f;
 constexpr float kIndexSearchVelocity = 1.0f;
-constexpr float kPositionVelocityLimit = 3.0f;  // Motor shaft rad/s.
+constexpr float kPositionVelocityLimit = 1.0f;  // Motor shaft rad/s.
 constexpr float kMaximumOutputTargetDegrees = 90.0f;
 constexpr float kPhaseShuntResistance = 0.06667f;
 constexpr float kCurrentSenseAmplifierGain = 10.0f;
+constexpr float kPhaseResistance = 0.77f;
+constexpr float kPhaseInductance = 61.6e-6f;
+constexpr float kCurrentLoopBandwidthHz = 100.0f;
+constexpr float kCurrentLimit = 0.05f;
+constexpr float kCurrentControllerP =
+    kPhaseInductance * _2PI * kCurrentLoopBandwidthHz;
+constexpr float kCurrentControllerI =
+    kPhaseResistance * _2PI * kCurrentLoopBandwidthHz;
+constexpr float kCurrentFilterTf =
+    1.0f / (_2PI * kCurrentLoopBandwidthHz * 5.0f);
 
 // Current-sense signal mapping from the board schematic. R18/R19/R20 are the
 // three modified 66.67 mOhm low-side phase shunts. The OPAMPs use external
@@ -285,18 +295,29 @@ void setup() {
   motor.linkSensor(&encoder);
   motor.linkCurrentSense(&current_sense);
   motor.controller = MotionControlType::angle;
-  motor.torque_controller = TorqueControlType::voltage;
+  motor.torque_controller = TorqueControlType::foc_current;
   motor.voltage_limit = kClosedLoopVoltageLimit;
+  motor.current_limit = kCurrentLimit;
+  motor.PID_current_q.P = kCurrentControllerP;
+  motor.PID_current_q.I = kCurrentControllerI;
+  motor.PID_current_q.D = 0.0f;
+  motor.PID_current_q.output_ramp = 0.0f;
+  motor.PID_current_d.P = kCurrentControllerP;
+  motor.PID_current_d.I = kCurrentControllerI;
+  motor.PID_current_d.D = 0.0f;
+  motor.PID_current_d.output_ramp = 0.0f;
+  motor.LPF_current_q.Tf = kCurrentFilterTf;
+  motor.LPF_current_d.Tf = kCurrentFilterTf;
   motor.voltage_sensor_align = kAlignmentVoltage;
   motor.velocity_index_search = kIndexSearchVelocity;
   // The encoder's instantaneous velocity estimate is noisy at this low
   // geared-output speed. Keep the first closed-loop tuning deliberately soft.
-  motor.PID_velocity.P = 0.1f;
-  motor.PID_velocity.I = 1.0f;
+  motor.PID_velocity.P = 0.02f;
+  motor.PID_velocity.I = 0.2f;
   motor.PID_velocity.D = 0.0f;
-  motor.PID_velocity.output_ramp = 20.0f;
-  motor.LPF_velocity.Tf = 0.1f;
-  motor.P_angle.P = 1.0f;
+  motor.PID_velocity.output_ramp = 0.1f;
+  motor.LPF_velocity.Tf = 0.05f;
+  motor.P_angle.P = 0.5f;
   motor.velocity_limit = kPositionVelocityLimit;
   if (!motor.init()) {
     debug_serial.println("ERROR: motor init failed");
@@ -316,7 +337,8 @@ void setup() {
   debug_serial.println("Power stage is disabled; send a to align first.");
   debug_serial.println(
       "aligned,run,target_output_deg,actual_output_deg,error_deg,"
-      "motor_rad_s,uq,motor_count,index_found");
+      "motor_rad_s,target_motor_rad_s,target_iq,uq,iq,id,motor_count,"
+      "index_found");
   debug_serial.println("CUR,iu_a,iv_reconstructed_a,iw_a,sum_a");
 }
 
@@ -357,7 +379,15 @@ void loop() {
   debug_serial.print(',');
   debug_serial.print(motor.shaft_velocity, 3);
   debug_serial.print(',');
+  debug_serial.print(motor.shaft_velocity_sp, 3);
+  debug_serial.print(',');
+  debug_serial.print(motor.current_sp, 4);
+  debug_serial.print(',');
   debug_serial.print(motor.voltage.q, 3);
+  debug_serial.print(',');
+  debug_serial.print(motor.current.q, 4);
+  debug_serial.print(',');
+  debug_serial.print(motor.current.d, 4);
   debug_serial.print(',');
   debug_serial.print(motor_count);
   debug_serial.print(',');
