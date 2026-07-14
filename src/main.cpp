@@ -1,6 +1,8 @@
 #include <Arduino.h>
+#include <HardwareTimer.h>
 #include <SimpleFOC.h>
 #include <stm32g4xx_hal_opamp.h>
+#include <stm32g4xx_hal_tim.h>
 
 #include "led.h"
 
@@ -25,6 +27,7 @@ constexpr float kBusVoltage = 12.0f;
 constexpr float kDriverVoltageLimit = 1.2f;
 constexpr float kClosedLoopVoltageLimit = 0.8f;
 constexpr float kAlignmentVoltage = 0.4f;
+constexpr float kFocAlignmentVoltage = 0.8f;
 constexpr float kIndexSearchVelocity = 1.0f;
 constexpr float kPositionVelocityLimit = 0.3f;  // Motor shaft rad/s.
 constexpr float kVelocityTestLimit = 0.3f;      // Motor shaft rad/s.
@@ -54,8 +57,144 @@ constexpr int kCurrentSensePinW = PB14; // OPAMP3_VOUT sampled by ADC.
 // OPAMP1 current-sense signals on this board.
 HardwareSerial debug_serial(PB4, PB3);
 
-Encoder encoder(kEncoderPinA, kEncoderPinB, kEncoderPulsesPerMotorTurn,
-                kEncoderPinZ);
+class Tim3EncoderSensor : public Sensor {
+ public:
+  Tim3EncoderSensor(float counts_per_turn, int index_pin)
+      : counts_per_turn_(counts_per_turn), index_pin_(index_pin) {}
+
+  void init() override {
+    active_instance_ = this;
+
+    __HAL_RCC_GPIOC_CLK_ENABLE();
+    GPIO_InitTypeDef gpio = {};
+    gpio.Pin = GPIO_PIN_6 | GPIO_PIN_7 | GPIO_PIN_8;
+    gpio.Mode = GPIO_MODE_AF_PP;
+    gpio.Pull = GPIO_NOPULL;
+    gpio.Speed = GPIO_SPEED_FREQ_HIGH;
+    gpio.Alternate = GPIO_AF2_TIM3;
+    HAL_GPIO_Init(GPIOC, &gpio);
+
+    timer_.setup(TIM3);
+    TIM_HandleTypeDef *handle = timer_.getHandle();
+    handle->Init.Prescaler = 0;
+    handle->Init.CounterMode = TIM_COUNTERMODE_UP;
+    handle->Init.Period = 0xFFFF;
+    handle->Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+    handle->Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+
+    TIM_Encoder_InitTypeDef config = {};
+    config.EncoderMode = TIM_ENCODERMODE_TI12;
+    config.IC1Polarity = TIM_ICPOLARITY_RISING;
+    config.IC1Selection = TIM_ICSELECTION_DIRECTTI;
+    config.IC1Prescaler = TIM_ICPSC_DIV1;
+    config.IC1Filter = 4;
+    config.IC2Polarity = TIM_ICPOLARITY_RISING;
+    config.IC2Selection = TIM_ICSELECTION_DIRECTTI;
+    config.IC2Prescaler = TIM_ICPSC_DIV1;
+    config.IC2Filter = 4;
+
+    initialized_ = HAL_TIM_Encoder_Init(handle, &config) == HAL_OK;
+    if (!initialized_) return;
+
+    TIM_IC_InitTypeDef index_config = {};
+    index_config.ICPolarity = TIM_ICPOLARITY_RISING;
+    index_config.ICSelection = TIM_ICSELECTION_DIRECTTI;
+    index_config.ICPrescaler = TIM_ICPSC_DIV1;
+    index_config.ICFilter = 4;
+    initialized_ =
+        HAL_TIM_IC_ConfigChannel(handle, &index_config, TIM_CHANNEL_3) == HAL_OK;
+    if (!initialized_) return;
+
+    __HAL_TIM_SET_COUNTER(handle, 0);
+    timer_overflows_ = 0;
+    count_offset_ = 0;
+    index_found_ = false;
+    timer_.setInterruptPriority(4, 0);
+    timer_.attachInterrupt(handleTimerOverflow);
+    timer_.attachInterrupt(3, handleIndexInterrupt);
+    HAL_NVIC_EnableIRQ(TIM3_IRQn);
+    initialized_ =
+        HAL_TIM_Encoder_Start(handle, TIM_CHANNEL_ALL) == HAL_OK;
+    if (!initialized_) return;
+    initialized_ = HAL_TIM_IC_Start_IT(handle, TIM_CHANNEL_3) == HAL_OK;
+    if (!initialized_) return;
+
+    // Calculate velocity over a fixed count window rather than per GPIO edge.
+    min_elapsed_time = 0.005f;
+    Sensor::init();
+  }
+
+  int needsSearch() override {
+    return index_found_ ? 0 : 1;
+  }
+
+  bool initialized() const {
+    return initialized_;
+  }
+
+  void handleOverflow() {
+    if (__HAL_TIM_IS_TIM_COUNTING_DOWN(timer_.getHandle())) {
+      timer_overflows_--;
+    } else {
+      timer_overflows_++;
+    }
+  }
+
+  void handleIndex() {
+    if (!initialized_) return;
+
+    const int64_t count = readExtendedCountUnsafe() + count_offset_;
+    const int64_t nearest_turn =
+        llround(static_cast<double>(count) / counts_per_turn_);
+    count_offset_ +=
+        nearest_turn * static_cast<int64_t>(counts_per_turn_) - count;
+    index_found_ = true;
+  }
+
+ protected:
+  float getSensorAngle() override {
+    noInterrupts();
+    const int64_t count = readExtendedCountUnsafe() + count_offset_;
+    interrupts();
+
+    int64_t turn_count = count % static_cast<int64_t>(counts_per_turn_);
+    if (turn_count < 0) turn_count += static_cast<int64_t>(counts_per_turn_);
+    return _2PI * static_cast<float>(turn_count) / counts_per_turn_;
+  }
+
+ private:
+  int64_t readExtendedCountUnsafe() {
+    TIM_HandleTypeDef *handle = timer_.getHandle();
+    int32_t overflows = timer_overflows_;
+    const uint16_t counter = static_cast<uint16_t>(__HAL_TIM_GET_COUNTER(handle));
+
+    // Account for a rollover whose IRQ is pending but not serviced yet.
+    if (__HAL_TIM_GET_FLAG(handle, TIM_FLAG_UPDATE) != RESET) {
+      overflows += __HAL_TIM_IS_TIM_COUNTING_DOWN(handle) ? -1 : 1;
+    }
+    return static_cast<int64_t>(overflows) * 65536 + counter;
+  }
+
+  static void handleTimerOverflow() {
+    if (active_instance_ != nullptr) active_instance_->handleOverflow();
+  }
+
+  static void handleIndexInterrupt() {
+    if (active_instance_ != nullptr) active_instance_->handleIndex();
+  }
+
+  float counts_per_turn_;
+  int index_pin_;
+  HardwareTimer timer_;
+  volatile int32_t timer_overflows_ = 0;
+  volatile int64_t count_offset_ = 0;
+  volatile bool index_found_ = false;
+  bool initialized_ = false;
+  static Tim3EncoderSensor *active_instance_;
+};
+
+Tim3EncoderSensor *Tim3EncoderSensor::active_instance_ = nullptr;
+Tim3EncoderSensor encoder(kEncoderCountsPerMotorTurn, kEncoderPinZ);
 
 // Board schematic phase mapping:
 // U = TIM1_CH1/CH1N, V = TIM1_CH2/CH2N, W = TIM1_CH3/CH3N.
@@ -124,18 +263,6 @@ bool initCurrentSenseFrontend() {
   // Allow the three analog paths to settle before the first zero-current read.
   delay(5);
   return true;
-}
-
-void handleEncoderA() {
-  encoder.handleA();
-}
-
-void handleEncoderB() {
-  encoder.handleB();
-}
-
-void handleEncoderZ() {
-  encoder.handleIndex();
 }
 
 void stopMotor() {
@@ -330,10 +457,14 @@ void setup() {
     }
   }
 
-  encoder.quadrature = Quadrature::ON;
-  encoder.pullup = Pullup::USE_EXTERN;
   encoder.init();
-  encoder.enableInterrupts(handleEncoderA, handleEncoderB, handleEncoderZ);
+  if (!encoder.initialized()) {
+    debug_serial.println("ERROR: TIM3 hardware encoder init failed");
+    while (true) {
+      led_toggle(Led::Led3);
+      delay(100);
+    }
+  }
 
   driver.voltage_power_supply = kBusVoltage;
   driver.voltage_limit = kDriverVoltageLimit;
@@ -374,7 +505,7 @@ void setup() {
   motor.PID_current_d.output_ramp = 0.0f;
   motor.LPF_current_q.Tf = kCurrentFilterTf;
   motor.LPF_current_d.Tf = kCurrentFilterTf;
-  motor.voltage_sensor_align = kAlignmentVoltage;
+  motor.voltage_sensor_align = kFocAlignmentVoltage;
   motor.velocity_index_search = kIndexSearchVelocity;
   // The encoder's instantaneous velocity estimate is noisy at this low
   // geared-output speed. Keep the first closed-loop tuning deliberately soft.
