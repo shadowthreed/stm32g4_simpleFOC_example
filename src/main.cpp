@@ -26,14 +26,15 @@ constexpr float kDriverVoltageLimit = 1.2f;
 constexpr float kClosedLoopVoltageLimit = 0.8f;
 constexpr float kAlignmentVoltage = 0.4f;
 constexpr float kIndexSearchVelocity = 1.0f;
-constexpr float kPositionVelocityLimit = 1.0f;  // Motor shaft rad/s.
+constexpr float kPositionVelocityLimit = 0.3f;  // Motor shaft rad/s.
+constexpr float kVelocityTestLimit = 0.3f;      // Motor shaft rad/s.
 constexpr float kMaximumOutputTargetDegrees = 90.0f;
 constexpr float kPhaseShuntResistance = 0.06667f;
 constexpr float kCurrentSenseAmplifierGain = 10.0f;
 constexpr float kPhaseResistance = 0.77f;
 constexpr float kPhaseInductance = 61.6e-6f;
 constexpr float kCurrentLoopBandwidthHz = 100.0f;
-constexpr float kCurrentLimit = 0.05f;
+constexpr float kCurrentLimit = 0.10f;
 constexpr float kCurrentControllerP =
     kPhaseInductance * _2PI * kCurrentLoopBandwidthHz;
 constexpr float kCurrentControllerI =
@@ -76,6 +77,19 @@ bool foc_aligned = false;
 float output_zero_motor_angle = 0.0f;
 float target_output_degrees = 0.0f;
 float target_motor_angle = 0.0f;
+float target_test_current = 0.0f;
+float target_test_velocity = 0.0f;
+
+enum class TestMode : uint8_t { Position, Current, Velocity };
+TestMode test_mode = TestMode::Position;
+
+uint32_t foc_window_start_us = 0;
+uint32_t foc_call_count = 0;
+uint64_t foc_execution_sum_us = 0;
+uint32_t foc_execution_max_us = 0;
+float foc_frequency_hz = 0.0f;
+float foc_execution_average_us = 0.0f;
+uint32_t foc_execution_peak_us = 0;
 
 bool initCurrentSenseOpamp(OPAMP_HandleTypeDef &opamp,
                            OPAMP_TypeDef *instance) {
@@ -130,6 +144,46 @@ void stopMotor() {
   debug_serial.println("STOP: power stage disabled");
 }
 
+void startCurrentTest(float target_current) {
+  if (!foc_aligned) {
+    debug_serial.println("ALIGN first: send a");
+    return;
+  }
+  if (fabsf(target_current) > kCurrentLimit) {
+    debug_serial.println("ERROR: current exceeds configured limit");
+    return;
+  }
+
+  target_test_current = target_current;
+  motor.controller = MotionControlType::torque;
+  test_mode = TestMode::Current;
+  motor.enable();
+  motor_running = true;
+  debug_serial.print("CURRENT: target Iq = ");
+  debug_serial.print(target_test_current, 4);
+  debug_serial.println(" A");
+}
+
+void startVelocityTest(float target_velocity) {
+  if (!foc_aligned) {
+    debug_serial.println("ALIGN first: send a");
+    return;
+  }
+  if (fabsf(target_velocity) > kVelocityTestLimit) {
+    debug_serial.println("ERROR: velocity must be within -0.3 to +0.3 rad/s");
+    return;
+  }
+
+  target_test_velocity = target_velocity;
+  motor.controller = MotionControlType::velocity;
+  test_mode = TestMode::Velocity;
+  motor.enable();
+  motor_running = true;
+  debug_serial.print("VELOCITY: target motor velocity = ");
+  debug_serial.print(target_test_velocity, 3);
+  debug_serial.println(" rad/s");
+}
+
 void setOutputTarget(float output_degrees) {
   if (!foc_aligned) {
     debug_serial.println("ALIGN first: send a");
@@ -144,6 +198,8 @@ void setOutputTarget(float output_degrees) {
   target_output_degrees = output_degrees;
   target_motor_angle = output_zero_motor_angle +
                        target_output_degrees / kRadiansToDegrees * kGearRatio;
+  motor.controller = MotionControlType::angle;
+  test_mode = TestMode::Position;
   motor.enable();
   motor_running = true;
   debug_serial.print("POSITION: target output = ");
@@ -236,11 +292,21 @@ void processCommand() {
       case 'P':
         setOutputTarget(debug_serial.parseFloat());
         break;
+      case 'i':
+      case 'I':
+        startCurrentTest(debug_serial.parseFloat());
+        break;
+      case 'v':
+      case 'V':
+        startVelocityTest(debug_serial.parseFloat());
+        break;
       case '\r':
       case '\n':
         break;
       default:
-        debug_serial.println("Commands: a=align, p <deg>=position, s=stop");
+        debug_serial.println(
+            "Commands: a=align, i <A>=Iq, v <rad/s>=velocity, "
+            "p <deg>=position, s=stop");
         break;
     }
   }
@@ -312,12 +378,12 @@ void setup() {
   motor.velocity_index_search = kIndexSearchVelocity;
   // The encoder's instantaneous velocity estimate is noisy at this low
   // geared-output speed. Keep the first closed-loop tuning deliberately soft.
-  motor.PID_velocity.P = 0.02f;
-  motor.PID_velocity.I = 0.2f;
+  motor.PID_velocity.P = 0.05f;
+  motor.PID_velocity.I = 1.0f;
   motor.PID_velocity.D = 0.0f;
-  motor.PID_velocity.output_ramp = 0.1f;
-  motor.LPF_velocity.Tf = 0.05f;
-  motor.P_angle.P = 0.5f;
+  motor.PID_velocity.output_ramp = 0.5f;
+  motor.LPF_velocity.Tf = 0.2f;
+  motor.P_angle.P = 1.0f;
   motor.velocity_limit = kPositionVelocityLimit;
   if (!motor.init()) {
     debug_serial.println("ERROR: motor init failed");
@@ -333,7 +399,9 @@ void setup() {
   motor.disable();
 
   debug_serial.println("Geared-output position control test");
-  debug_serial.println("Commands: a=align, p <deg>=position, s=stop");
+  debug_serial.println(
+      "Commands: a=align, i <A>=Iq, v <rad/s>=velocity, "
+      "p <deg>=position, s=stop");
   debug_serial.println("Power stage is disabled; send a to align first.");
   debug_serial.println(
       "aligned,run,target_output_deg,actual_output_deg,error_deg,"
@@ -346,10 +414,44 @@ void loop() {
   processCommand();
 
   if (motor_running) {
+    const uint32_t foc_start_us = micros();
     motor.loopFOC();
-    motor.move(target_motor_angle);
+    const uint32_t foc_duration_us = micros() - foc_start_us;
+    foc_call_count++;
+    foc_execution_sum_us += foc_duration_us;
+    foc_execution_max_us = max(foc_execution_max_us, foc_duration_us);
+
+    switch (test_mode) {
+      case TestMode::Current:
+        motor.move(target_test_current);
+        break;
+      case TestMode::Velocity:
+        motor.move(target_test_velocity);
+        break;
+      case TestMode::Position:
+        motor.move(target_motor_angle);
+        break;
+    }
   } else {
     encoder.update();
+  }
+
+  const uint32_t foc_now_us = micros();
+  if (foc_window_start_us == 0) {
+    foc_window_start_us = foc_now_us;
+  }
+  const uint32_t foc_window_us = foc_now_us - foc_window_start_us;
+  if (foc_window_us >= 1000000U) {
+    foc_frequency_hz = foc_call_count * 1000000.0f / foc_window_us;
+    foc_execution_average_us =
+        foc_call_count > 0
+            ? static_cast<float>(foc_execution_sum_us) / foc_call_count
+            : 0.0f;
+    foc_execution_peak_us = foc_execution_max_us;
+    foc_call_count = 0;
+    foc_execution_sum_us = 0;
+    foc_execution_max_us = 0;
+    foc_window_start_us = foc_now_us;
   }
 
   static uint32_t last_report_ms = 0;
@@ -392,6 +494,13 @@ void loop() {
   debug_serial.print(motor_count);
   debug_serial.print(',');
   debug_serial.println(encoder.needsSearch() ? 0 : 1);
+
+  debug_serial.print("FOC,");
+  debug_serial.print(foc_frequency_hz, 1);
+  debug_serial.print(',');
+  debug_serial.print(foc_execution_average_us, 2);
+  debug_serial.print(',');
+  debug_serial.println(foc_execution_peak_us);
 
   const PhaseCurrent_s phase_current = current_sense.getPhaseCurrents();
   const float current_u = phase_current.a;
