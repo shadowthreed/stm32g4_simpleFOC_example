@@ -25,7 +25,8 @@ constexpr float kDriverVoltageLimit = 1.2f;
 constexpr float kClosedLoopVoltageLimit = 0.8f;
 constexpr float kAlignmentVoltage = 0.4f;
 constexpr float kIndexSearchVelocity = 1.0f;
-constexpr float kClosedLoopMotorVelocity = 2.0f;  // Motor shaft rad/s.
+constexpr float kPositionVelocityLimit = 3.0f;  // Motor shaft rad/s.
+constexpr float kMaximumOutputTargetDegrees = 90.0f;
 
 // Board schematic: USART2_RX = PB4 and USART2_TX = PB3. Do not use the
 // generic board's default Serial mapping (PA3/PA2), which conflicts with the
@@ -42,7 +43,9 @@ BLDCMotor motor(kMotorPolePairs);
 
 bool motor_running = false;
 bool foc_aligned = false;
-float target_motor_velocity = 0.0f;
+float output_zero_motor_angle = 0.0f;
+float target_output_degrees = 0.0f;
+float target_motor_angle = 0.0f;
 
 void handleEncoderA() {
   encoder.handleA();
@@ -57,24 +60,30 @@ void handleEncoderZ() {
 }
 
 void stopMotor() {
-  target_motor_velocity = 0.0f;
   motor_running = false;
   motor.disable();
   debug_serial.println("STOP: power stage disabled");
 }
 
-void startMotor(float velocity) {
+void setOutputTarget(float output_degrees) {
   if (!foc_aligned) {
     debug_serial.println("ALIGN first: send a");
     return;
   }
 
-  target_motor_velocity = velocity;
+  if (fabsf(output_degrees) > kMaximumOutputTargetDegrees) {
+    debug_serial.println("ERROR: target must be within -90 to +90 degrees");
+    return;
+  }
+
+  target_output_degrees = output_degrees;
+  target_motor_angle = output_zero_motor_angle +
+                       target_output_degrees / kRadiansToDegrees * kGearRatio;
   motor.enable();
   motor_running = true;
-  debug_serial.print("RUN: target motor velocity = ");
-  debug_serial.print(target_motor_velocity, 3);
-  debug_serial.println(" rad/s");
+  debug_serial.print("POSITION: target output = ");
+  debug_serial.print(target_output_degrees, 3);
+  debug_serial.println(" deg");
 }
 
 bool searchEncoderIndex() {
@@ -102,7 +111,7 @@ bool searchEncoderIndex() {
   }
 
   motor.disable();
-  motor.controller = MotionControlType::velocity;
+  motor.controller = MotionControlType::angle;
   motor.voltage_limit = kClosedLoopVoltageLimit;
 
   if (encoder.needsSearch()) {
@@ -136,6 +145,11 @@ void alignFoc() {
     return;
   }
 
+  encoder.update();
+  output_zero_motor_angle = encoder.getAngle();
+  target_output_degrees = 0.0f;
+  target_motor_angle = output_zero_motor_angle;
+
   debug_serial.print("ALIGN OK, zero_electric_angle=");
   debug_serial.print(motor.zero_electric_angle, 6);
   debug_serial.print(", sensor_direction=");
@@ -145,14 +159,6 @@ void alignFoc() {
 void processCommand() {
   while (debug_serial.available() > 0) {
     switch (debug_serial.read()) {
-      case 'f':
-      case 'F':
-        startMotor(kClosedLoopMotorVelocity);
-        break;
-      case 'r':
-      case 'R':
-        startMotor(-kClosedLoopMotorVelocity);
-        break;
       case 's':
       case 'S':
         stopMotor();
@@ -161,11 +167,15 @@ void processCommand() {
       case 'A':
         alignFoc();
         break;
+      case 'p':
+      case 'P':
+        setOutputTarget(debug_serial.parseFloat());
+        break;
       case '\r':
       case '\n':
         break;
       default:
-        debug_serial.println("Commands: a=align, f=forward, r=reverse, s=stop");
+        debug_serial.println("Commands: a=align, p <deg>=position, s=stop");
         break;
     }
   }
@@ -177,6 +187,7 @@ void setup() {
   led_init();
 
   debug_serial.begin(115200);
+  debug_serial.setTimeout(100);
   SimpleFOCDebug::enable(&debug_serial);
 
   encoder.quadrature = Quadrature::ON;
@@ -198,16 +209,20 @@ void setup() {
 
   motor.linkDriver(&driver);
   motor.linkSensor(&encoder);
-  motor.controller = MotionControlType::velocity;
+  motor.controller = MotionControlType::angle;
   motor.torque_controller = TorqueControlType::voltage;
   motor.voltage_limit = kClosedLoopVoltageLimit;
   motor.voltage_sensor_align = kAlignmentVoltage;
   motor.velocity_index_search = kIndexSearchVelocity;
-  motor.PID_velocity.P = 0.2f;
-  motor.PID_velocity.I = 2.0f;
+  // The encoder's instantaneous velocity estimate is noisy at this low
+  // geared-output speed. Keep the first closed-loop tuning deliberately soft.
+  motor.PID_velocity.P = 0.1f;
+  motor.PID_velocity.I = 1.0f;
   motor.PID_velocity.D = 0.0f;
   motor.PID_velocity.output_ramp = 20.0f;
-  motor.LPF_velocity.Tf = 0.02f;
+  motor.LPF_velocity.Tf = 0.1f;
+  motor.P_angle.P = 1.0f;
+  motor.velocity_limit = kPositionVelocityLimit;
   if (!motor.init()) {
     debug_serial.println("ERROR: motor init failed");
     driver.disable();
@@ -221,12 +236,12 @@ void setup() {
   // state. Rotation is only permitted after a serial command.
   motor.disable();
 
-  debug_serial.println("Encoder closed-loop velocity test");
-  debug_serial.println("Commands: a=align, f=forward, r=reverse, s=stop");
+  debug_serial.println("Geared-output position control test");
+  debug_serial.println("Commands: a=align, p <deg>=position, s=stop");
   debug_serial.println("Power stage is disabled; send a to align first.");
   debug_serial.println(
-      "aligned,run,target_rad_s,actual_rad_s,uq,dc_u,dc_v,dc_w,"
-      "motor_count,output_deg,index_found");
+      "aligned,run,target_output_deg,actual_output_deg,error_deg,"
+      "motor_rad_s,uq,motor_count,index_found");
 }
 
 void loop() {
@@ -234,7 +249,7 @@ void loop() {
 
   if (motor_running) {
     motor.loopFOC();
-    motor.move(target_motor_velocity);
+    motor.move(target_motor_angle);
   } else {
     encoder.update();
   }
@@ -249,28 +264,26 @@ void loop() {
   const float motor_angle_rad = encoder.getAngle();
   const long motor_count =
       lroundf(motor_angle_rad * kEncoderCountsPerMotorTurn / _2PI);
-  const float motor_angle_deg = motor_angle_rad * kRadiansToDegrees;
-  const float output_angle_deg = motor_angle_deg / kGearRatio;
+  const float output_angle_deg =
+      (motor_angle_rad - output_zero_motor_angle) * kRadiansToDegrees /
+      kGearRatio;
+  const float output_error_deg = target_output_degrees - output_angle_deg;
 
   debug_serial.print(foc_aligned ? 1 : 0);
   debug_serial.print(',');
   debug_serial.print(motor_running ? 1 : 0);
   debug_serial.print(',');
-  debug_serial.print(target_motor_velocity, 3);
+  debug_serial.print(target_output_degrees, 3);
+  debug_serial.print(',');
+  debug_serial.print(output_angle_deg, 3);
+  debug_serial.print(',');
+  debug_serial.print(output_error_deg, 3);
   debug_serial.print(',');
   debug_serial.print(motor.shaft_velocity, 3);
   debug_serial.print(',');
   debug_serial.print(motor.voltage.q, 3);
   debug_serial.print(',');
-  debug_serial.print(driver.dc_a, 4);
-  debug_serial.print(',');
-  debug_serial.print(driver.dc_b, 4);
-  debug_serial.print(',');
-  debug_serial.print(driver.dc_c, 4);
-  debug_serial.print(',');
   debug_serial.print(motor_count);
-  debug_serial.print(',');
-  debug_serial.print(output_angle_deg, 3);
   debug_serial.print(',');
   debug_serial.println(encoder.needsSearch() ? 0 : 1);
 
