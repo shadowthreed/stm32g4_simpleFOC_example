@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <SimpleFOC.h>
+#include <stm32g4xx_hal_opamp.h>
 
 #include "led.h"
 
@@ -27,6 +28,15 @@ constexpr float kAlignmentVoltage = 0.4f;
 constexpr float kIndexSearchVelocity = 1.0f;
 constexpr float kPositionVelocityLimit = 3.0f;  // Motor shaft rad/s.
 constexpr float kMaximumOutputTargetDegrees = 90.0f;
+constexpr float kPhaseShuntResistance = 0.06667f;
+constexpr float kCurrentSenseAmplifierGain = 10.0f;
+
+// Current-sense signal mapping from the board schematic. R18/R19/R20 are the
+// three modified 66.67 mOhm low-side phase shunts. The OPAMPs use external
+// feedback resistors, so they must run in standalone mode with external output.
+constexpr int kCurrentSensePinU = PC3;  // OPAMP1_VOUT sampled by ADC.
+constexpr int kCurrentSensePinV = PC4;  // OPAMP2_VOUT, diagnostic only.
+constexpr int kCurrentSensePinW = PB14; // OPAMP3_VOUT sampled by ADC.
 
 // Board schematic: USART2_RX = PB4 and USART2_TX = PB3. Do not use the
 // generic board's default Serial mapping (PA3/PA2), which conflicts with the
@@ -40,12 +50,57 @@ Encoder encoder(kEncoderPinA, kEncoderPinB, kEncoderPulsesPerMotorTurn,
 // U = TIM1_CH1/CH1N, V = TIM1_CH2/CH2N, W = TIM1_CH3/CH3N.
 BLDCDriver6PWM driver(PA8, PB13, PA9, PA12, PA10, PB15);
 BLDCMotor motor(kMotorPolePairs);
+// SimpleFOC's STM32G4 low-side backend uses one ADC injected sequence. PC3 and
+// PB14 are both on ADC1, so measure U/W and reconstruct V = -(U + W).
+LowsideCurrentSense current_sense(kPhaseShuntResistance,
+                                  kCurrentSenseAmplifierGain,
+                                  kCurrentSensePinU, _NC,
+                                  kCurrentSensePinW);
+
+OPAMP_HandleTypeDef opamp1 = {};
+OPAMP_HandleTypeDef opamp2 = {};
+OPAMP_HandleTypeDef opamp3 = {};
 
 bool motor_running = false;
 bool foc_aligned = false;
 float output_zero_motor_angle = 0.0f;
 float target_output_degrees = 0.0f;
 float target_motor_angle = 0.0f;
+
+bool initCurrentSenseOpamp(OPAMP_HandleTypeDef &opamp,
+                           OPAMP_TypeDef *instance) {
+  opamp.Instance = instance;
+  opamp.Init.PowerMode = OPAMP_POWERMODE_HIGHSPEED;
+  opamp.Init.Mode = OPAMP_STANDALONE_MODE;
+  opamp.Init.InvertingInput = OPAMP_INVERTINGINPUT_IO0;
+  opamp.Init.NonInvertingInput = OPAMP_NONINVERTINGINPUT_IO0;
+  opamp.Init.InternalOutput = DISABLE;
+  opamp.Init.TimerControlledMuxmode = OPAMP_TIMERCONTROLLEDMUXMODE_DISABLE;
+  opamp.Init.UserTrimming = OPAMP_TRIMMING_FACTORY;
+
+  return HAL_OPAMP_Init(&opamp) == HAL_OK &&
+         HAL_OPAMP_Start(&opamp) == HAL_OK;
+}
+
+bool initCurrentSenseFrontend() {
+  // External OPAMP input and output pins must remain in analog mode. OPAMP
+  // outputs are PA2/PA6/PB1 and are routed on the PCB to PC3/PC4/PB14.
+  constexpr int analog_pins[] = {PA1, PA3, PA2, PA7, PA5, PA6,
+                                 PB0, PB2, PB1, PC3, PC4, PB14};
+  for (const int pin : analog_pins) {
+    pinMode(pin, INPUT_ANALOG);
+  }
+
+  if (!initCurrentSenseOpamp(opamp1, OPAMP1) ||
+      !initCurrentSenseOpamp(opamp2, OPAMP2) ||
+      !initCurrentSenseOpamp(opamp3, OPAMP3)) {
+    return false;
+  }
+
+  // Allow the three analog paths to settle before the first zero-current read.
+  delay(5);
+  return true;
+}
 
 void handleEncoderA() {
   encoder.handleA();
@@ -189,6 +244,15 @@ void setup() {
   debug_serial.begin(115200);
   debug_serial.setTimeout(100);
   SimpleFOCDebug::enable(&debug_serial);
+  analogReadResolution(12);
+
+  if (!initCurrentSenseFrontend()) {
+    debug_serial.println("ERROR: OPAMP current-sense frontend init failed");
+    while (true) {
+      led_toggle(Led::Led3);
+      delay(100);
+    }
+  }
 
   encoder.quadrature = Quadrature::ON;
   encoder.pullup = Pullup::USE_EXTERN;
@@ -208,7 +272,18 @@ void setup() {
   }
 
   motor.linkDriver(&driver);
+  current_sense.linkDriver(&driver);
+  if (!current_sense.init()) {
+    debug_serial.println("ERROR: low-side current-sense init failed");
+    driver.disable();
+    while (true) {
+      led_toggle(Led::Led3);
+      delay(100);
+    }
+  }
+
   motor.linkSensor(&encoder);
+  motor.linkCurrentSense(&current_sense);
   motor.controller = MotionControlType::angle;
   motor.torque_controller = TorqueControlType::voltage;
   motor.voltage_limit = kClosedLoopVoltageLimit;
@@ -242,6 +317,7 @@ void setup() {
   debug_serial.println(
       "aligned,run,target_output_deg,actual_output_deg,error_deg,"
       "motor_rad_s,uq,motor_count,index_found");
+  debug_serial.println("CUR,iu_a,iv_reconstructed_a,iw_a,sum_a");
 }
 
 void loop() {
@@ -286,6 +362,19 @@ void loop() {
   debug_serial.print(motor_count);
   debug_serial.print(',');
   debug_serial.println(encoder.needsSearch() ? 0 : 1);
+
+  const PhaseCurrent_s phase_current = current_sense.getPhaseCurrents();
+  const float current_u = phase_current.a;
+  const float current_w = phase_current.c;
+  const float current_v = -(current_u + current_w);
+  debug_serial.print("CUR,");
+  debug_serial.print(current_u, 4);
+  debug_serial.print(',');
+  debug_serial.print(current_v, 4);
+  debug_serial.print(',');
+  debug_serial.print(current_w, 4);
+  debug_serial.print(',');
+  debug_serial.println(current_u + current_v + current_w, 4);
 
   led_toggle(Led::Led2);
 }
