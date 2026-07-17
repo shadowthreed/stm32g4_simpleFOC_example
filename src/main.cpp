@@ -29,9 +29,11 @@ constexpr float kClosedLoopVoltageLimit = 0.8f;
 constexpr float kAlignmentVoltage = 0.4f;
 constexpr float kFocAlignmentVoltage = 0.8f;
 constexpr float kIndexSearchVelocity = 1.0f;
-constexpr float kPositionVelocityLimit = 0.3f;  // Motor shaft rad/s.
-constexpr float kVelocityTestLimit = 0.3f;      // Motor shaft rad/s.
-constexpr float kMaximumOutputTargetDegrees = 90.0f;
+constexpr float kPositionVelocityLimit = 10.0f; // Motor shaft rad/s.
+constexpr float kPositionAccelerationLimit = 5.0f; // Motor shaft rad/s^2.
+constexpr float kPositionTrackingGain = 1.0f;       // rad/s per rad.
+constexpr float kVelocityTestLimit = 10.0f;     // Motor shaft rad/s.
+constexpr float kMaximumOutputTargetDegrees = 360.0f;
 constexpr float kPhaseShuntResistance = 0.06667f;
 constexpr float kCurrentSenseAmplifierGain = 10.0f;
 constexpr float kPhaseResistance = 0.77f;
@@ -122,6 +124,10 @@ class Tim3EncoderSensor : public Sensor {
     // Calculate velocity over a fixed count window rather than per GPIO edge.
     min_elapsed_time = 0.005f;
     Sensor::init();
+    velocity_sample_count_ = readCountAtomic();
+    velocity_sample_us_ = micros();
+    last_count_change_us_ = velocity_sample_us_;
+    velocity_estimate_ = 0.0f;
   }
 
   int needsSearch() override {
@@ -130,6 +136,26 @@ class Tim3EncoderSensor : public Sensor {
 
   bool initialized() const {
     return initialized_;
+  }
+
+  float getVelocity() override {
+    const uint32_t now_us = micros();
+    const uint32_t elapsed_us = now_us - velocity_sample_us_;
+    if (elapsed_us >= 5000U) {
+      const int64_t count = readCountAtomic();
+      const int64_t delta_count = count - velocity_sample_count_;
+      if (delta_count != 0) {
+        velocity_estimate_ =
+            static_cast<float>(delta_count) * _2PI / counts_per_turn_ /
+            (elapsed_us * 1e-6f);
+        last_count_change_us_ = now_us;
+      } else if (now_us - last_count_change_us_ >= 50000U) {
+        velocity_estimate_ = 0.0f;
+      }
+      velocity_sample_count_ = count;
+      velocity_sample_us_ = now_us;
+    }
+    return velocity_estimate_;
   }
 
   void handleOverflow() {
@@ -163,6 +189,13 @@ class Tim3EncoderSensor : public Sensor {
   }
 
  private:
+  int64_t readCountAtomic() {
+    noInterrupts();
+    const int64_t count = readExtendedCountUnsafe() + count_offset_;
+    interrupts();
+    return count;
+  }
+
   int64_t readExtendedCountUnsafe() {
     TIM_HandleTypeDef *handle = timer_.getHandle();
     int32_t overflows = timer_overflows_;
@@ -189,6 +222,10 @@ class Tim3EncoderSensor : public Sensor {
   volatile int32_t timer_overflows_ = 0;
   volatile int64_t count_offset_ = 0;
   volatile bool index_found_ = false;
+  int64_t velocity_sample_count_ = 0;
+  uint32_t velocity_sample_us_ = 0;
+  uint32_t last_count_change_us_ = 0;
+  float velocity_estimate_ = 0.0f;
   bool initialized_ = false;
   static Tim3EncoderSensor *active_instance_;
 };
@@ -216,6 +253,9 @@ bool foc_aligned = false;
 float output_zero_motor_angle = 0.0f;
 float target_output_degrees = 0.0f;
 float target_motor_angle = 0.0f;
+float trajectory_motor_angle = 0.0f;
+float trajectory_motor_velocity = 0.0f;
+uint32_t position_profile_last_us = 0;
 float target_test_current = 0.0f;
 float target_test_velocity = 0.0f;
 
@@ -297,7 +337,7 @@ void startVelocityTest(float target_velocity) {
     return;
   }
   if (fabsf(target_velocity) > kVelocityTestLimit) {
-    debug_serial.println("ERROR: velocity must be within -0.3 to +0.3 rad/s");
+    debug_serial.println("ERROR: velocity must be within -10 to +10 rad/s");
     return;
   }
 
@@ -318,14 +358,19 @@ void setOutputTarget(float output_degrees) {
   }
 
   if (fabsf(output_degrees) > kMaximumOutputTargetDegrees) {
-    debug_serial.println("ERROR: target must be within -90 to +90 degrees");
+    debug_serial.println("ERROR: target must be within -360 to +360 degrees");
     return;
   }
 
   target_output_degrees = output_degrees;
   target_motor_angle = output_zero_motor_angle +
                        target_output_degrees / kRadiansToDegrees * kGearRatio;
-  motor.controller = MotionControlType::angle;
+  encoder.update();
+  trajectory_motor_angle = encoder.getAngle();
+  trajectory_motor_velocity = 0.0f;
+  position_profile_last_us = micros();
+  motor.PID_velocity.reset();
+  motor.controller = MotionControlType::velocity;
   test_mode = TestMode::Position;
   motor.enable();
   motor_running = true;
@@ -397,6 +442,9 @@ void alignFoc() {
   output_zero_motor_angle = encoder.getAngle();
   target_output_degrees = 0.0f;
   target_motor_angle = output_zero_motor_angle;
+  trajectory_motor_angle = output_zero_motor_angle;
+  trajectory_motor_velocity = 0.0f;
+  position_profile_last_us = micros();
 
   debug_serial.print("ALIGN OK, zero_electric_angle=");
   debug_serial.print(motor.zero_electric_angle, 6);
@@ -507,13 +555,13 @@ void setup() {
   motor.LPF_current_d.Tf = kCurrentFilterTf;
   motor.voltage_sensor_align = kFocAlignmentVoltage;
   motor.velocity_index_search = kIndexSearchVelocity;
-  // The encoder's instantaneous velocity estimate is noisy at this low
-  // geared-output speed. Keep the first closed-loop tuning deliberately soft.
-  motor.PID_velocity.P = 0.05f;
-  motor.PID_velocity.I = 1.0f;
+  // Keep the unloaded high-speed response soft enough to avoid integral
+  // wind-up and shorten the feedback delay compared with low-speed bring-up.
+  motor.PID_velocity.P = 0.001f;
+  motor.PID_velocity.I = 0.003f;
   motor.PID_velocity.D = 0.0f;
   motor.PID_velocity.output_ramp = 0.5f;
-  motor.LPF_velocity.Tf = 0.2f;
+  motor.LPF_velocity.Tf = 0.02f;
   motor.P_angle.P = 1.0f;
   motor.velocity_limit = kPositionVelocityLimit;
   if (!motor.init()) {
@@ -560,7 +608,43 @@ void loop() {
         motor.move(target_test_velocity);
         break;
       case TestMode::Position:
-        motor.move(target_motor_angle);
+        {
+          const uint32_t profile_now_us = micros();
+          const float profile_dt =
+              (profile_now_us - position_profile_last_us) * 1e-6f;
+          position_profile_last_us = profile_now_us;
+
+          const float trajectory_remaining =
+              target_motor_angle - trajectory_motor_angle;
+          const float braking_velocity =
+              sqrtf(2.0f * kPositionAccelerationLimit *
+                    fabsf(trajectory_remaining));
+          const float desired_velocity =
+              _constrain(braking_velocity, 0.0f, kPositionVelocityLimit) *
+              (trajectory_remaining >= 0.0f ? 1.0f : -1.0f);
+          const float max_velocity_step =
+              kPositionAccelerationLimit * profile_dt;
+          trajectory_motor_velocity +=
+              _constrain(desired_velocity - trajectory_motor_velocity,
+                         -max_velocity_step, max_velocity_step);
+
+          const float previous_remaining = trajectory_remaining;
+          trajectory_motor_angle += trajectory_motor_velocity * profile_dt;
+          const float new_remaining =
+              target_motor_angle - trajectory_motor_angle;
+          if (previous_remaining * new_remaining <= 0.0f) {
+            trajectory_motor_angle = target_motor_angle;
+            trajectory_motor_velocity = 0.0f;
+          }
+
+          const float position_correction =
+              kPositionTrackingGain *
+              (trajectory_motor_angle - motor.shaft_angle);
+          const float velocity_command =
+              _constrain(trajectory_motor_velocity + position_correction,
+                         -kPositionVelocityLimit, kPositionVelocityLimit);
+          motor.move(velocity_command);
+        }
         break;
     }
   } else {
